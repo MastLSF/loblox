@@ -1,0 +1,17 @@
+{
+  "name": "loblox",
+  "private": true,
+  "version": "0.4.0",
+  "type": "module",
+  "scripts": {
+    "core": "asc core/world.ts -o out/core.wasm --runtime stub --maximumMemory 64 --noAssert --optimize --use abort=core/world/trap",
+    "build": "npm run core && node build.mjs",
+    "test": "npm run build && node --test test/physics.test.mjs",
+    "browser": "node test/browser.mjs"
+  },
+  "devDependencies": {
+    "assemblyscript": "0.28.9",
+    "three": "0.159.0",
+    "esbuild": "0.25.12"
+  }
+}
