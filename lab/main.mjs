@@ -1,7 +1,7 @@
 import {Simulation,hz} from '../core/simulation.mjs'
 import {labs,trialScene,trialStep,trials} from './arena.mjs'
 import {stage} from './stage.mjs'
-import {controls} from './input.mjs'
+import {controls,relativePad} from './input.mjs'
 import {sound} from './audio.mjs'
 const $=s=>document.querySelector(s)
 function init(){
@@ -27,21 +27,40 @@ function init(){
     sim.push(0,a.x>0?-6.35:6.35,.8,0)
   }
   const input=controls({canvas:$('canvas'),reset:()=>start(),push,unfold,cancel:id=>sim.cancel(id)})
+  const normalKeys=$('#keys').innerHTML
+  function copyActor(target,b){
+    const hands=target.hands
+    Object.assign(target,b)
+    if(b.hands){
+      target.hands=hands??[{},{}]
+      for(const side of [0,1]) Object.assign(target.hands[side],b.hands[side])
+    }
+    return target
+  }
   function start(test=null){
     trial=test
     frame=0;finish=-1;acc=0
     sim.setup(test?trialScene(test):labs[lab])
     sim.mark=undefined
+    sim.sweep=undefined
     previousTerrain=sim.terrain.map(t=>({...t}))
     surfaces=sim.terrain.map(t=>({...t}))
-    scene.reset({terrain:surfaces,bodies:sim.bodies,links:sim.links})
+    const fixture=labs[lab]
+    scene.reset({terrain:surfaces,bodies:sim.bodies,links:sim.links,arms:test?null:fixture.arms})
+    for(const btn of choices.querySelectorAll('[data-lab]')) btn.setAttribute('aria-current',String(+btn.dataset.lab===lab))
+    $('#aux').hidden=!fixture.aux
+    $('#aux span').textContent=fixture.aux??''
+    $('#push').hidden=!!fixture.aux
+    $('#aux').classList.remove('latched')
+    $('#grab').classList.remove('latched')
+    $('#keys').innerHTML=fixture.arms?'<b>1P</b><kbd>W A S D</kbd><span>E '+fixture.action+'</span><span>'+(fixture.aux?'Q '+fixture.aux:'A/D 摆动')+'</span><b>2P</b><kbd>← ↑ ↓ →</kbd><span>回车 跳</span><span>'+(fixture.arms==='tug'||fixture.arms==='wall'?'/ · Shift':'Shift 抓')+'</span>':normalKeys
     $('#lab').disabled=!!test
     $('#lab').textContent=labs[lab].title+' ▾'
     $('#scenes').hidden=true
     input.align(sim.bodies[0])
     input.clear()
-    previous=sim.bodies.map(b=>({...b}))
-    actors=sim.bodies.map(b=>({...b}))
+    previous=sim.bodies.map(b=>copyActor({},b))
+    actors=sim.bodies.map(b=>copyActor({},b))
     $('#toast').hidden=true
     $('#result').hidden=!test
     $('#actions').hidden=$('#keys').hidden=$('#hint').hidden=!!test
@@ -80,6 +99,16 @@ function init(){
     btn.onclick=()=>{lab=i;start();say(fixture.hint)}
     choices.append(btn)
   }
+  const showPad=relativePad(),openPad=document.createElement('button')
+  openPad.id='openPad'
+  openPad.textContent='相对轨迹 · T'
+  openPad.onclick=()=>{
+    choices.hidden=true
+    unfold(false)
+    input.clear()
+    showPad()
+  }
+  choices.append(openPad)
   window.addEventListener('pointerdown',e=>{
     if(!choices.contains(e.target) && e.target!==$('#lab')) choices.hidden=true
   })
@@ -101,15 +130,17 @@ function init(){
     say(['双人镜头','背后视角 · 前后移动，左右转向','跟随 1P','场地全景'][view])
   }
   window.addEventListener('keydown',e=>{
-    if(e.code==='KeyV'&&!e.repeat&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!trial&&!$('#manual').open) choices.children[(lab+1)%labs.length].click()
-    if(e.code==='KeyC'&&!e.repeat&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!$('#manual').open) $('#view').click()
+    if(e.repeat||e.ctrlKey||e.metaKey||e.altKey||trial||$('dialog[open]')) return
+    if(e.code==='KeyV') choices.children[(lab+1)%labs.length].click()
+    if(e.code==='KeyC') $('#view').click()
+    if(e.code==='KeyT') openPad.click()
   })
   window.addEventListener('resize',()=>{input.clear();scene.resize()})
   function step(){
     for(const t of sim.terrain) Object.assign(previousTerrain[t.id],t)
-    for(const b of sim.bodies) Object.assign(previous[b.id],b)
+    for(const b of sim.bodies) copyActor(previous[b.id],b)
     if(!trial) {
-      input.apply(sim,views[view]==='chase')
+      input.apply(sim,views[view]==='chase',labs[lab].arms)
       sim.tick()
     } else if(finish<0){
       const metric=trialStep(sim,trial,frame)
@@ -129,7 +160,13 @@ function init(){
     const a=sim.bodies[0]
     if(!trial && a.grip!==previous[0].grip && a.grip>=0) say('跑动或转身时松手，顺势甩出')
     if(!trial && a.grip<0 && previous[0].grip>=0) $('#toast').hidden=true
-    const caption=a.grip>=0?(Math.hypot(a.vx,a.vz)>1.4||a.vy>1?'甩出':a.grip===1?'推开':'抛出'):a.hold?'抓取中':'按住抓'
+    const {arms,action}=labs[lab]
+    if(arms && !trial){
+      const latched=h=>h?.active && (h.body>=0||h.terrain>=0)
+      $('#grab').classList.toggle('latched',!!latched(a.hands?.[arms==='hammer'?0:1]))
+      $('#aux').classList.toggle('latched',arms!=='hammer' && !!latched(a.hands?.[0]))
+    }
+    const caption=action??(a.grip>=0?(Math.hypot(a.vx,a.vz)>1.4||a.vy>1?'甩出':a.grip===1?'推开':'抛出'):a.hold?'抓取中':'按住抓')
     if($('#grab span').textContent!==caption) $('#grab span').textContent=caption
     frame++
   }
@@ -137,7 +174,7 @@ function init(){
   function loop(now){
     const dt=last?Math.min(.1,(now-last)/1000):0
     last=now
-    if(!document.hidden && !$('#manual').open){
+    if(!document.hidden && !$('#manual').open && !$('#pad').open){
       acc+=dt*hz
       // Avoid losing a tick at an exact 30 Hz boundary after a long RAF timeline.
       while(acc>=1-1e-9){step();acc=Math.max(0,acc-1)}
@@ -147,7 +184,11 @@ function init(){
       }
       for(const actor of actors){
         const b=sim.bodies[actor.id],p=previous[b.id]
-        Object.assign(actor,b)
+        copyActor(actor,b)
+        if(b.hands && p.hands) for(const side of [0,1]){
+          const hand=actor.hands[side],old=p.hands[side]
+          if(hand.active && old.active) for(const k of ['x','y','z']) hand[k]=old[k]+(hand[k]-old[k])*acc
+        }
         for(const key of ['x','y','z','vx','vy','vz','fx','fz','tx','tz','height','stumble','slopeX','slopeZ']){
           actor[key]=p[key]+(b[key]-p[key])*acc
         }
@@ -158,6 +199,7 @@ function init(){
   }
   tune()
   start()
+  if(location.hash==='#relative') openPad.click()
   loop(performance.now())
   $('canvas').dataset.ready='true'
 }

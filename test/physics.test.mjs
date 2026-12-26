@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {Simulation} from '../core/simulation.mjs'
-import {labs,arena,trialScene,trialStep,trials} from '../lab/arena.mjs'
+import {labs,arena,armControls,trialScene,trialStep,trials} from '../lab/arena.mjs'
 import {puppet} from '../view/puppet.mjs'
 import {Group, Object3D} from 'three'
 
@@ -272,6 +272,184 @@ test('30 Hz full lab benchmark, including readback',()=>{
 
 const floor={x:0,z:0,top:1,halfX:3,halfZ:2}
 const walker={kind:'person',x:0,y:1,z:0,r:.36}
+const upright={...walker,y:0}
+const prop={kind:'ball',x:.24,z:.90,y:.83,r:.25,friction:0}
+const wall={x:0,z:1,top:3,hx:2,hz:.55,climbable:true}
+function armsLab(kind) {
+  const sim=run(.45,labs.find(l=>l.arms===kind))
+  const [a,b]=sim.bodies
+  function frame(hold,x=0,aux=false,other=false,drag=null){
+    const p={hold,x,z:0},q={hold:other,x:0,z:0}
+    armControls(sim,kind,p,q,aux,drag)
+    sim.input(0,p);sim.input(1,q);sim.tick()
+  }
+  return {sim,a,b,frame}
+}
+
+test('physical hands collide, respect reach and match a replacement skin',()=>{
+  const w=scene([upright,prop])
+  assert.ok(w.hand(0,0,{x:-20,reach:.5}))
+  assert.ok(w.hand(0,1,{z:.74}))
+  let peak=0
+  for(let i=0;i<8;i++){w.tick();peak=Math.max(peak,w.bodies[0].hands[1].hit)}
+  const [p,ball]=w.bodies,[left,right]=p.hands
+  assert.ok(peak>.1 && ball.vz>1 && right.body===-1)
+  assert.ok(Math.abs(left.x+.74)<.01)
+  const model=puppet(new Group(),()=>({position:new Object3D().position,material:{}}),()=>({sides})=>{
+    sides.forEach(({wrist},i)=>assert.ok(wrist.distanceTo(p.hands[i])<1e-8))
+  })
+  model.pose(p,w.bodies,1/30,.68,()=>{})
+  assert.equal(w.hand(0,0,{x:NaN}),false)
+  assert.equal(w.hand(0,0,{body:0}),false)
+  assert.equal(w.hand(1,1,{}),false)
+  assert.equal(w.hand(0,2,{}),false)
+  assert.equal(w.hand(0,0,{mode:'invalid'}),false)
+  assert.equal(w.hand(0,0,{terrain:2}),false)
+  assert.equal(w.hand(0,0,{body:1,terrain:0}),false)
+  w.hand(0,0,{hold:true,body:1})
+  advance(w,10)
+  assert.equal(left.body,-1,'an id filter cannot fetch a distant ball')
+})
+
+test('arm reaction depends on mass, releasing preserves actual sweep velocity',()=>{
+  const results=[.2,4].map(mass=>{
+    const s=scene([{...upright,friction:0},{...prop,mass}])
+    const [a,b]=s.bodies
+    s.hand(0,1,{z:.6,hold:true,body:1});advance(s,4)
+    assert.equal(a.hands[1].body,1)
+    s.hand(0,1,{x:.52,z:.24,y:.18,hold:true,body:1});advance(s,2)
+    assert.ok(a.vx<0 && b.vx>0 && Math.abs(a.vx+mass*b.vx)<.02)
+    const v=b.vx,back=-a.vx
+    s.releaseHand(0,1);s.tick()
+    assert.equal(a.hands[1].active,0)
+    assert.ok(Math.abs(v-b.vx)<.03)
+    return {v,back}
+  })
+  assert.ok(results[0].v>3*results[1].v && results[1].back>3*results[0].back)
+})
+
+test('elastic grip yields, overload latches open, reset and legacy climb take control',()=>{
+  function pull(mode){
+    const s=scene([upright],[wall])
+    s.hand(0,1,{z:.38,y:.52,hold:true,mode});advance(s,6)
+    s.hand(0,1,{z:.35,y:-.22,hold:true,mode});advance(s,4)
+    return s.bodies[0].y
+  }
+  assert.ok(pull('pull')>pull('elastic')+.2)
+  assert.equal(pull('swing'),0)
+  const s=scene([upright],[wall])
+  s.hand(0,1,{hold:true,terrain:0,strength:1})
+  const p=advance(s,12),h=p.hands[1]
+  assert.ok(h.broken && h.terrain===-1)
+  s.hand(0,1,{hold:true,terrain:0});advance(s,3)
+  assert.equal(h.terrain,-1)
+  s.hand(0,1,{hold:false});s.tick()
+  s.hand(0,1,{hold:true,terrain:0});advance(s,3)
+  assert.equal(h.terrain,0)
+  assert.ok(s.beginClimb(0,2))
+  assert.equal(h.active,0)
+  assert.ok(!s.hand(0,1,{}))
+  s.endClimb(0)
+  s.hand(0,1,{hold:true});s.tick();s.cancel(0);s.tick()
+  assert.equal(h.active,0)
+  s.setup(labs[0])
+  assert.equal(s.handView,null)
+  assert.equal(s.bodies[0].hands,undefined)
+})
+
+test('anchors ride translating and rotating surfaces in local coordinates',()=>{
+  for(const moving of [{travelY:.45,period:3},{disc:true,spin:1.4}]){
+    const s=scene([upright],[{...wall,hx:.55,climbable:false,...moving}])
+    s.hand(0,1,{z:.6,y:.23,hold:true,terrain:0})
+    const h=advance(s,8).hands[1],t=s.terrain[0]
+    const dx=h.x-t.x,dz=h.z-t.z,dy=h.y-t.top,angle=t.angle
+    advance(s,30)
+    const c=Math.cos(t.angle-angle),sn=Math.sin(t.angle-angle)
+    assert.equal(h.terrain,0)
+    assert.ok(Math.abs(h.y-t.top-dy)<1e-8)
+    assert.ok(Math.hypot(h.x-t.x-c*dx+sn*dz,h.z-t.z-sn*dx-c*dz)<1e-8)
+  }
+})
+
+test('a linked hammer hits on the forward arc, stays assembled and can fly free',()=>{
+  const {sim,a,b,frame}=armsLab('hammer')
+  const [, ,grip,head]=sim.bodies
+  let hit=0,recoil=0
+  for(let i=0;i<40;i++){
+    frame(i>=18)
+    hit=Math.max(hit,b.hit);recoil=Math.max(recoil,a.vx)
+    assert.ok(Math.abs(Math.hypot(grip.x-head.x,grip.y+grip.r-head.y-head.r,grip.z-head.z)-.82)<.025)
+  }
+  assert.ok(hit>4 && recoil>.5 && b.x<-.9)
+  assert.equal(a.hands[0].body,2)
+  const y=head.y
+  for(let i=0;i<14;i++) frame(true,0,false,false,{x:0,y:-1})
+  assert.ok(head.y>y+.3)
+  frame(true,0,true)
+  assert.equal(a.hands[0].active,0)
+  advance(sim,30)
+  assert.ok(head.y<.2)
+})
+
+test('one-handed orbit conserves tangent on release and falls back to ground',()=>{
+  const {a,frame}=armsLab('swing')
+  let min=Infinity,max=-Infinity
+  for(let n=0;n<46;n++){
+    frame(true,1)
+    if(n>=8){
+      const h=a.hands[1]
+      assert.equal(h.terrain,0)
+      assert.ok(Math.hypot(a.x-.24-h.x,a.y+1.09-h.y,a.z-h.z)<.745)
+      min=Math.min(min,a.z);max=Math.max(max,a.z)
+    }
+  }
+  assert.ok(min<-.28 && max>.28 && a.y>.45)
+  const {vx,vz}=a
+  frame(false)
+  assert.ok(a.vx*vx+a.vz*vz>.85*(vx*vx+vz*vz))
+  for(let n=0;n<15;n++) frame(false)
+  assert.ok(a.grounded && !a.hands[1].active)
+})
+
+test('alternating independent physical holds climb without locking the torso',()=>{
+  const {a,frame}=armsLab('wall')
+  for(let n=0;n<90;n++) frame(n%30<18,0,(n+15)%30<18)
+  assert.equal(a.climbMode,0)
+  assert.ok(a.y>3.5 && a.hands[0].terrain===0)
+  for(let n=0;n<35;n++) frame(false)
+  assert.equal(a.y,0)
+})
+
+test('two people can grab each other, release separately and drag a passive player',()=>{
+  const {a,b,frame}=armsLab('tug')
+  for(let n=0;n<18;n++) frame(true,0,false,true)
+  assert.equal(a.hands[1].body,1)
+  assert.equal(b.hands[1].body,0)
+  for(let n=0;n<24;n++) frame(true,-1)
+  assert.ok(a.x<-2 && b.x<-1 && b.hands[1].body===-1 && a.hands[1].body===1)
+})
+
+test('active hand replay is bounded, deterministic and uses fixed memory',()=>{
+  for(const kind of ['hammer','swing','wall','tug']){
+    const first=armsLab(kind),second=armsLab(kind)
+    const size=first.sim.core.memory.buffer.byteLength
+    for(let i=0;i<1500;i++){
+      for(const lab of [first,second]){
+        if(kind==='hammer') lab.frame(i%30<15)
+        if(kind==='swing') lab.frame(true,1)
+        if(kind==='wall') lab.frame(i%30<18,0,(i+15)%30<18)
+        if(kind==='tug') lab.frame(true,Math.sin(.1*i),true,true,{x:Math.cos(.1*i),y:Math.sin(.1*i)})
+      }
+      for(const key of ['view','handView']) assert.ok(first.sim[key].every((v,k)=>Number.isFinite(v)&&v===second.sim[key][k]))
+      for(const p of [first.a,first.b]) for(const [side,h] of (p.hands??[]).entries()){
+        if(!h.active) continue
+        const offset=side ? .24 : -.24
+        assert.ok(Math.hypot(h.x-p.x-offset*p.fz,h.y-p.y-1.09,h.z-p.z+offset*p.fx)<.78)
+      }
+    }
+    assert.equal(first.sim.core.memory.buffer.byteLength,size)
+  }
+})
 function advance(sim,n){for(let i=0;i<n;i++) sim.tick();return sim.bodies[0]}
 function scene(bodies,terrain=[],links=[]){return run(.45,{...arena,bodies,terrain,links})}
 test('same incline, different traction, walk off and jump again only on landing',()=>{

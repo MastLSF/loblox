@@ -210,16 +210,20 @@ export function puppet(parent,shadow,createSkin=skin){
         hand.set(b[handLimb===0?'leftHandX':'rightHandX'],b[handLimb===0?'leftHandY':'rightHandY'],b[handLimb===0?'leftHandZ':'rightHandZ'])
           .addScaledVector(wallNormal,.065)
       }
-      if(first || target || (climbing && (b.climbMask&(1<<handLimb))!==0)) {
+      const physical=b.hands?.[handLimb]
+      if(physical?.active){
+        f.wrist.set(physical.x,physical.y,physical.z)
+        f.vel.setScalar(0)
+      } else if(first || target || (climbing && (b.climbMask&(1<<handLimb))!==0)) {
         f.wrist.copy(hand)
         f.vel.setScalar(0)
       } else {
         f.wrist.addScaledVector(shift,.78)
         spring(f.wrist,f.vel,hand,dt,follow?1020:445,follow?40:31-11*flair)
       }
-      f.wrist.y=Math.max(.13+level(f.wrist),f.wrist.y)
+      if(!physical?.active) f.wrist.y=Math.max(.13+level(f.wrist),f.wrist.y)
       const elbowPole=forward.clone().negate().addScaledVector(side,.66*sign).addScaledVector(up,-.68)
-      const stretch=target?clamp(start.distanceTo(hand)/.63,1,1.115):1
+      const stretch=physical?.active?Math.max(1,(start.distanceTo(f.wrist)+.002)/.634):target?clamp(start.distanceTo(hand)/.63,1,1.115):1
       const elbow=joint(start,f.wrist,elbowPole,.318*stretch,.316*stretch)
       f.startArm=start;f.elbow=elbow
     }

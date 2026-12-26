@@ -88,7 +88,7 @@ dialog strong{color:var(--blue)}
  #actions button{position:absolute}
  #grab{right:0;bottom:0}
  #jump{right:6px;bottom:94px}
- #push{right:94px;bottom:16px}
+ #push,#aux{right:94px;bottom:16px}
  #keys{display:none}
  .tag{font-size:11px;padding:4px 7px}
 }
@@ -121,8 +121,30 @@ dialog strong{color:var(--blue)}
  #settings .row button{padding:7px 0}
 }
 #lab{width:auto;padding:0 10px;color:#154cb4;background:#e6eeff;font-size:13px}
-#scenes{position:absolute;top:calc(var(--top) + 52px);right:var(--right);z-index:10;padding:6px;display:grid;min-width:114px}
-#scenes button{padding:10px 20px}
+#scenes{position:absolute;top:calc(var(--top) + 52px);right:var(--right);z-index:10;padding:6px;display:grid;grid-template-columns:repeat(3,1fr);gap:3px;max-height:calc(100dvh - var(--top) - 60px);overflow:auto;touch-action:pan-y}
+#scenes button{padding:10px 17px}
+#scenes button[aria-current=true],#aux.active{color:#fff;background:var(--blue)}
+#scenes button[data-lab]:nth-child(n+6):not([aria-current=true]){background:#e7f0ff;color:#154cb4}
+#scenes #openPad{grid-column:1/-1;background:#13385c;color:white;margin-top:3px;gap:10px}
+#pad{position:fixed;inset:0;width:100vw;height:100dvh;max-width:none;max-height:none;margin:0;padding:0;border-radius:0;background:#f6fafe;color:var(--ink);overflow:hidden;user-select:none}
+#pad[open]{display:flex;flex-direction:column}
+#padTop{display:flex;align-items:center;gap:6px;margin:var(--top) var(--right) 12px var(--left)}
+#padTop strong{font-size:17px;margin-right:auto}
+#padTop button{padding:7px 14px;background:#e0ebfa;color:#154cb4}
+#padTop #padExit{background:#173955;color:white}
+#padArea{position:relative;flex:1;overflow:hidden;touch-action:none;cursor:crosshair;background:radial-gradient(#7398b744 1px,transparent 1.3px) center/20px 20px,linear-gradient(to right,#e7f2ff 50%,#fff1e6 50%)}
+#padArea::before{position:absolute;left:50%;top:0;bottom:0;border-left:1px dashed #5d798d75;content:""}
+#padArea>*{pointer-events:none;position:absolute;--accent:#195de0;color:var(--accent)}
+#padArea>:last-child{--accent:#cf5016;left:50%}
+#padArea section{width:50%;top:0;bottom:0;text-align:center}
+#padArea output{display:inline-block;margin-top:12px;font:700 clamp(10px,3vw,13px)/1.6 monospace;white-space:pre}
+#padArea i,#padArea b{position:absolute;left:0;top:0;display:grid;place-items:center;border-radius:50%;transform:translate(-50%,-50%);border:2px solid white}
+#padArea b{width:44px;height:44px;box-shadow:0 3px 10px #10395933;color:white;background:var(--accent);font:700 17px Arial}
+#padArea i{width:29px;height:29px;border-color:var(--accent)}
+#padArea i:not([hidden])+b{outline:2px solid var(--accent);outline-offset:3px}
+#padTip{text-align:center;font-size:13px;margin:12px var(--right) var(--bottom) var(--left);color:#395772}
+#actions button.latched{box-shadow:0 0 0 3px #fff,0 0 0 6px #00b990}
+#toast{max-width:94vw;white-space:normal;text-align:center}
 @media(max-width:440px){#brand{font-size:0;gap:0}#lab{padding:0 7px}}
 </style>
 </head>
@@ -142,6 +164,7 @@ dialog strong{color:var(--blue)}
 <div id="stick" hidden><i></i></div>
 <div id="actions">
 <button id="push"><svg viewBox="0 0 24 24"><path d="m3 6 6 6-6 6m8-12 6 6-6 6m10-13v14"/></svg>侧推<kbd>F</kbd></button>
+<button id="aux" hidden><span>左手</span><kbd>Q</kbd></button>
 <button id="jump"><svg viewBox="0 0 24 24"><path d="M4 20h16M12 3v12M6 9l6-6 6 6"/></svg>跳跃<kbd>空格</kbd></button>
 <button id="grab"><svg viewBox="0 0 24 24"><path d="M6 10V6a1.6 1.6 0 0 1 3.2 0v3-5a1.6 1.6 0 0 1 3.2 0v5-4a1.6 1.6 0 0 1 3.2 0v5-2a1.6 1.6 0 0 1 3.2 0v7C19 23 10 24 6 18l-3-5q-.8-3 2-2l2 2"/></svg><span>按住抓</span><kbd>E</kbd></button>
 </div>
@@ -162,12 +185,24 @@ dialog strong{color:var(--blue)}
 <dialog id="manual">
 <h2>人物物理试验场<button id="done" aria-label="关闭说明">✕</button></h2>
 <p><strong>场地</strong>　点右上角场地名或按 V 换场。R 重置当前场地，C 切换镜头。</p>
+<p><strong>相对轨迹</strong>　在场地菜单选择「相对轨迹」或按 T。左右半区可同时拖动，抬指后换个位置继续。</p>
+<p><strong>挥锤</strong>　按住 E 横扫，松开回摆。拖动挥锤键自由调整方向和高度。挥动时按 Q 抛锤，R 复位。</p>
+<p><strong>绕柱</strong>　在悬柱下按住 E 起跳抓住柱底，按 A 或 D 加速摆动，松开 E 飞出。</p>
+<p><strong>攀墙与拉扯</strong>　Q 左手、E 右手。绿圈表示抓稳。交替换手上升。拉扯时可分别拖动两颗手键，空手挥动或抓住人后甩动。2P 用 / 和 Shift 分别控制两手。</p>
 <p><strong>1P</strong>　拖动场地或按 WASD 移动。空格跳跃，按住 E 靠近球或对手抓取。F 从侧面推自己一下。</p>
 <p><strong>松手</strong>　站稳推人或抛球，助跑扔得远，横移或拐弯可以侧甩。起跳时松手会抛得更高。</p>
 <p><strong>2P</strong>　同一键盘用方向键移动，回车跳跃，Shift 抓取。一个人也能把另一位当作陪练。</p>
 <p><strong>背后视角</strong>　按 C 或点相机切换。1P 用 W/S 前进后退、A/D 转身，触控时上下移动、左右转向。抓住人后左右改为绕对方移动。</p>
 <p>失控感越高，刹车越慢，也越容易被撞倒。在调校里能分别调整惯性、失衡和动作幅度。修改动作幅度只改变姿势。</p>
 <p>用固定输入测试对比参数，按 R 或点箭头复位。复位会保留当前调校。</p>
+</dialog>
+<dialog id="pad" aria-label="相对轨迹触控">
+<div id="padTop"><strong>相对轨迹</strong><button id="padReset">复位</button><button id="padExit">返回</button></div>
+<div id="padArea">
+<section><output></output><i hidden></i><b>A</b></section>
+<section><output></output><i hidden></i><b>B</b></section>
+</div>
+<div id="padTip">左右各控一点，任意处起触<br>滑多少，移多少。松开停住，换位置接着拖。</div>
 </dialog>
 <div id="fatal" hidden></div>
 <!--build-->

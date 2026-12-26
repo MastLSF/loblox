@@ -45,6 +45,8 @@ class Body {
   kick: f64 = 0
   climbIntent: bool = false
   climbLock: bool = false
+  hands: i32 = 0
+  swinging: bool = false
   support: i32 = -1
   wasOn: i32 = -1
   carried: i32 = -1
@@ -150,7 +152,7 @@ class Body {
     let ax = this.ix*speed*pace+cx-this.vx, az = this.iz*speed*pace+cz-this.vz
     const power = input > .02 ? (42.-31.*inertia) : (46.-40.*inertia)
     const brace: f64 = this.holders>0 && input<.02 ? .23 : 1.
-    const traction = (ground ? brace*grip*this.friction : .27)*(prone ? .065 : 1.-.84*this.stumble)
+    const traction = (this.swinging && input<.02 ? 0. : ground ? brace*grip*this.friction : .27)*(prone ? .065 : 1.-.84*this.stumble)
     const ratio = min(1., power*traction*DT / max(.0001,len(ax,az)))
     ax *= ratio
     az *= ratio
@@ -212,7 +214,7 @@ class Body {
   }
 
   reach(): void {
-    if (this.down > 0.) return
+    if (this.down > 0. || this.hands!=0) return
     if (this.grip < 0 && this.hold) {
       let best: f64 = 2.
       for (let j=0; j<count; j++) {
@@ -426,6 +428,7 @@ function beginClimbBody(id:i32,mode:i32):bool {
   const ti=findClimbSurface(b)
   if(ti<0) return false
   const t=terrains[ti]
+  clearHands(id)
   r.mode=mode;r.terrain=ti;r.side=chooseSide(b,t);r.mask=0
   r.y=max(b.y,.02);r.tangent=tangentOf(r,b.x,b.z,t)
   setWallPosition(b,r,t)
@@ -562,6 +565,7 @@ export function link(a:i32,b:i32,x:f64,y:f64,z:f64,length:f64,slack:bool):bool {
 }
 
 export function reset(halfX:f64,halfZ:f64): void {
+  for(let i=0;i<count;i++) clearHands(i)
   count = 0
   terrainCount = 0
   linkCount = 0
@@ -676,6 +680,7 @@ export function face(i:i32,x:f64,z:f64): void {
 }
 export function cancel(i:i32): void {
   if(i<0 || i>=count) return
+  clearHands(i)
   const b=bodies[i]
   b.grip=-1
   b.hold=b.jump=false
@@ -699,6 +704,7 @@ export function attachClimbLimb(i:i32,limb:i32,terrain:i32,side:i32,u:f64,y:f64)
   if(b.kind!=PERSON || !t.climbable || !isFinite(u+y)) return false
   if(r.mode==0){r.mode=2;r.terrain=terrain;r.side=side;r.y=b.y;r.tangent=tangentOf(r,b.x,b.z,t)}
   if(r.terrain!=terrain || r.side!=side) return false
+  clearHands(i)
   const normalX=sideNormal(side),normalZ=sideNormalZ(side)
   const half=side==0||side==1?t.hz-.24:t.hx-.24
   const tangent=clampRange(u,-1.,1.)*half
@@ -811,7 +817,287 @@ function contact(a:Body,b:Body,ia:i32,ib:i32): void {
   if (b.kind==BALL && a.kind==PAD) transmit(b,nx,nz,-v)
 }
 
+// Optional physical wrists. Hand coordinates are in world space. A motor goal
+// is an offset from the shoulder in world axes, independent of the camera/skin.
+const PALM:f64=.105, SHOULDER:f64=1.09
+const PULL=0, SWING=1, ELASTIC=2
+const HAND_STRIDE=14
+@inline function norm3(x:f64,y:f64,z:f64):f64 { return Math.sqrt(x*x+y*y+z*z) }
+class Hand {
+  active:bool=false
+  hold:bool=false
+  broken:bool=false
+  mode:i32=0
+  filter:i32=-1
+  body:i32=-1
+  terrain:i32=-1
+  side:f64=0.
+  x:f64=0.; y:f64=0.; z:f64=0.
+  vx:f64=0.; vy:f64=0.; vz:f64=0.
+  // Goal, local contact offset and optional tool direction.
+  gx:f64=0.; gy:f64=0.; gz:f64=0.
+  ox:f64=0.; oy:f64=0.; oz:f64=0.
+  ax:f64=0.; ay:f64=0.; az:f64=0.
+  reach:f64=0.
+  force:f64=0.
+  strength:f64=0.
+  load:f64=0.
+  hit:f64=0.
+
+  get attached():bool { return this.body>=0 || this.terrain>=0 }
+  detach():void { this.body=this.terrain=-1 }
+  overload(f:f64):bool {
+    this.load=max(this.load,f)
+    if(this.strength<=0. || f<=this.strength) return false
+    this.broken=true
+    this.detach()
+    return true
+  }
+  follow():void {
+    if(this.body<0) return
+    const b=bodies[this.body]
+    this.x=b.x+this.ox;this.y=b.y+this.oy;this.z=b.z+this.oz
+    this.vx=b.vx;this.vy=b.vy;this.vz=b.vz
+  }
+  advanceAnchor():void {
+    if(this.terrain<0){this.follow();return}
+    const t=terrains[this.terrain]
+    const c=Math.cos(t.angle),s=Math.sin(t.angle)
+    const x=t.x+c*this.ox-s*this.oz,z=t.z+s*this.ox+c*this.oz
+    const y=t.heightAt(x,z)+this.oy
+    this.vx=(x-this.x)/DT;this.vy=(y-this.y)/DT;this.vz=(z-this.z)/DT
+    this.x=x;this.y=y;this.z=z
+  }
+
+  // Test the palm against a capsule, upright crate or platform. A closed
+  // hand can latch only here, so requesting an id cannot create a remote grip.
+  touch(p:Body,id:i32,dx:f64,dy:f64,dz:f64,radius:f64):void {
+    const d=norm3(dx,dy,dz), depth=radius+PALM-d
+    const grab=this.hold && !this.broken && (this.filter<0 || this.filter==id)
+    const gap:f64=grab ? -.035 : 0.
+    if(depth < gap) return
+    const nx=d>.00001?dx/d:0.,ny=d>.00001?dy/d:1.,nz=d>.00001?dz/d:0.
+    this.x+=nx*depth;this.y+=ny*depth;this.z+=nz*depth
+    let recoil:f64=0.
+    if(id<LIMIT){
+      const b=bodies[id]
+      if(grab){
+        this.body=id
+        this.ox=this.x-b.x;this.oy=this.y-b.y;this.oz=this.z-b.z
+        this.follow()
+        return
+      }
+      const closing=(this.vx-b.vx)*nx+(this.vy-b.vy)*ny+(this.vz-b.vz)*nz
+      if(closing>=0.) return
+      const impulse=-1.16*closing/(6.+b.inv)
+      const kick=impulse*b.inv
+      recoil=impulse
+      b.vx-=nx*kick;b.vy-=ny*kick;b.vz-=nz*kick
+      if(b.inv>0.) b.shock(-nx*kick,-nz*kick)
+      this.vx+=nx*impulse*6.;this.vy+=ny*impulse*6.;this.vz+=nz*impulse*6.
+      this.hit=max(this.hit,impulse)
+    }else{
+      const t=terrains[id-LIMIT]
+      if(grab){
+        const c=Math.cos(t.angle),s=Math.sin(t.angle)
+        this.terrain=id-LIMIT
+        this.ox=c*(this.x-t.x)+s*(this.z-t.z)
+        this.oz=c*(this.z-t.z)-s*(this.x-t.x)
+        this.oy=this.y-t.heightAt(this.x,this.z)
+        this.vx=t.vx;this.vy=t.vy;this.vz=t.vz
+        return
+      }
+      const v=min(0.,(this.vx-t.vx)*nx+(this.vy-t.vy)*ny+(this.vz-t.vz)*nz)
+      this.vx-=v*nx;this.vy-=v*ny;this.vz-=v*nz
+      this.hit=max(this.hit,-v/6.)
+      recoil=-v/6.
+    }
+    // Let the elbow absorb part of an open-palm impact.
+    const back=recoil*p.inv*.48
+    p.vx+=nx*back;p.vy+=ny*back;p.vz+=nz*back
+    p.shock(nx*back,nz*back)
+  }
+  contacts(p:Body):void {
+    for(let i=0;i<terrainCount && !this.attached;i++){
+      const t=terrains[i],dx=this.x-t.x,dz=this.z-t.z
+      const scale=t.disc?min(1.,t.hx/max(.00001,len(dx,dz))):1.
+      const x=t.disc?dx*scale:limit(dx,t.hx),z=t.disc?dz*scale:limit(dz,t.hz)
+      const top=t.heightAt(x+t.x,z+t.z)
+      this.touch(p,LIMIT+i,dx-x,this.y-clampRange(this.y,t.thickness>0.?top-t.thickness:0.,top),dz-z,0.)
+    }
+    for(let i=0;i<count && !this.attached;i++){
+      const b=bodies[i]
+      if(b==p) continue
+      const dx=this.x-b.x,dz=this.z-b.z,dy=this.y-b.y
+      if(b.kind==BOX) this.touch(p,i,dx-limit(dx,b.r),dy-clampRange(dy,0.,b.height),dz-limit(dz,b.r),0.)
+      else this.touch(p,i,dx,dy-clampRange(dy,b.r,b.height-b.r),dz,b.r)
+    }
+  }
+
+  // A directed tool uses two masses on a rigid link. Apply opposite impulses
+  // at the endpoints. Its head can lag, deflect, and rotate after release.
+  orient(a:Body):void {
+    if(this.ax==0. && this.ay==0. && this.az==0.) return
+    for(let i=0;i<linkCount;i++){
+      const l=links[i]
+      if(l.a!=this.body || l.b<0 || l.slack) continue
+      const b=bodies[l.b],d=l.length
+      if(!b.inv) continue
+      const x=(a.x-b.x+d*this.ax)*640.+(a.vx-b.vx)*30.
+      const y=(a.y+a.height*.5-b.y-b.height*.5+d*this.ay)*640.+(a.vy-b.vy)*30.
+      const z=(a.z-b.z+d*this.az)*640.+(a.vz-b.vz)*30.
+      const k=DT*min(1./(a.inv+b.inv),this.force/max(.001,norm3(x,y,z)))
+      a.vx-=x*k*a.inv;a.vy-=y*k*a.inv;a.vz-=z*k*a.inv
+      b.vx+=x*k*b.inv;b.vy+=y*k*b.inv;b.vz+=z*k*b.inv
+      break
+    }
+  }
+  drive(p:Body):void {
+    this.advanceAnchor()
+    const sx=p.x+this.side*p.fz,sy=p.y+SHOULDER,sz=p.z-this.side*p.fx
+    if(!this.attached){
+      const k=min(1.,this.reach/max(.00001,norm3(this.gx,this.gy,this.gz)))
+      this.vx+=((sx+this.gx*k-this.x)*1100.+(p.vx-this.vx)*48.)*DT
+      this.vy+=((sy+this.gy*k-this.y)*1100.+(p.vy-this.vy)*48.)*DT
+      this.vz+=((sz+this.gz*k-this.z)*1100.+(p.vz-this.vz)*48.)*DT
+      const step=DT*min(1.,12./max(.001,norm3(this.vx,this.vy,this.vz)))
+      this.x+=this.vx*step;this.y+=this.vy*step;this.z+=this.vz*step
+      const bound=min(1.,this.reach/max(.00001,norm3(this.x-sx,this.y-sy,this.z-sz)))
+      this.x=limit(sx+(this.x-sx)*bound,width-PALM)
+      this.y=max(PALM,sy+(this.y-sy)*bound)
+      this.z=limit(sz+(this.z-sz)*bound,depth-PALM)
+      this.contacts(p)
+      if(!this.attached) return
+    }
+    if(this.mode==SWING) return
+    const b=this.body>=0?bodies[this.body]:p
+    const w=this.body>=0?b.inv:0., inv=p.inv+w
+    const k=this.mode==ELASTIC?94.:560.,drag=this.mode==ELASTIC?10.:37.
+    const x=(sx+this.gx-this.x)*k+(p.vx-this.vx)*drag
+    const y=(sy+this.gy-this.y)*k+(p.vy-this.vy)*drag
+    const z=(sz+this.gz-this.z)*k+(p.vz-this.vz)*drag
+    const f=norm3(x,y,z)/inv
+    if(this.overload(min(f,this.force))) return
+    const j=DT/inv*min(1.,this.force/max(f,.001))
+    p.vx-=x*j*p.inv;p.vy-=y*j*p.inv;p.vz-=z*j*p.inv
+    if(w>0.){
+      b.vx+=x*j*w;b.vy+=y*j*w;b.vz+=z*j*w
+      if(this.mode==PULL) this.orient(b)
+    }
+  }
+  // Project only outward velocity at full extension. Tangential motion survives.
+  solve(p:Body):void {
+    this.follow()
+    const x=this.x-p.x-this.side*p.fz,y=this.y-p.y-SHOULDER,z=this.z-p.z+this.side*p.fx
+    const d=norm3(x,y,z)
+    if(d<=this.reach) return
+    if(!this.attached){
+      const k=1.-this.reach/d
+      this.x-=x*k;this.y-=y*k;this.z-=z*k
+      return
+    }
+    const b=this.body>=0?bodies[this.body]:p
+    const w=this.body>=0?b.inv:0.,inv=p.inv+w
+    const v=max(0.,((this.vx-p.vx)*x+(this.vy-p.vy)*y+(this.vz-p.vz)*z)/d)
+    if(this.overload(v/(DT*inv))) return
+    const m=(d-this.reach)/(d*inv),j=v/(d*inv)
+    p.x+=x*m*p.inv;p.y+=y*m*p.inv;p.z+=z*m*p.inv
+    p.vx+=x*j*p.inv;p.vy+=y*j*p.inv;p.vz+=z*j*p.inv
+    if(w>0.){
+      b.x-=x*m*w;b.y-=y*m*w;b.z-=z*m*w
+      b.vx-=x*j*w;b.vy-=y*j*w;b.vz-=z*j*w
+    }
+  }
+}
+const wrists=new StaticArray<Hand>(LIMIT*2)
+const handData=new StaticArray<f64>(LIMIT*2*HAND_STRIDE)
+for(let i=0;i<LIMIT*2;i++) wrists[i]=new Hand()
+let activeHands:i32=0
+
+export function releaseHand(id:i32,side:i32):void {
+  if(id<0 || id>=count || side<0 || side>1) return
+  const p=bodies[id],h=wrists[2*id+side]
+  if(!h.active) return
+  h.active=h.broken=h.hold=false
+  h.detach()
+  p.hands&=~(1<<side)
+  activeHands--
+}
+function clearHands(id:i32):void {
+  releaseHand(id,0);releaseHand(id,1)
+  bodies[id].swinging=false
+}
+export function hand(id:i32,side:i32,x:f64,y:f64,z:f64,hold:bool,mode:i32,filter:i32,
+    reach:f64,force:f64,strength:f64,ax:f64,ay:f64,az:f64):bool {
+  if(id<0 || id>=count || side<0 || side>1 || mode<PULL || mode>ELASTIC ||
+    !isFinite(x+y+z+reach+force+strength+ax+ay+az) || reach<.1 || reach>3. ||
+    force<=0. || force>1000. || strength<0. || filter< -1 || filter==id ||
+    (filter>=count && (filter<LIMIT || filter>=LIMIT+terrainCount))) return false
+  const p=bodies[id],h=wrists[2*id+side]
+  if(p.kind!=PERSON || p.down>0. || rigs[id].mode!=0 || p.climbIntent) return false
+  if(!h.active){
+    p.hands|=1<<side
+    p.grip=-1
+    h.side=side==0?-.24:.24
+    h.x=p.x+p.fz*h.side;h.y=p.y+SHOULDER;h.z=p.z-p.fx*h.side
+    h.vx=p.vx;h.vy=p.vy;h.vz=p.vz
+    h.active=true;activeHands++
+  }
+  if(!hold || (filter>=0 && h.attached && filter!=(h.body>=0?h.body:LIMIT+h.terrain))) h.detach()
+  if(!hold) h.broken=false
+  const scale=min(1.,reach/max(.00001,norm3(x,y,z)))
+  h.gx=x*scale;h.gy=y*scale;h.gz=z*scale
+  const n=max(.00001,norm3(ax,ay,az))
+  h.ax=ax/n;h.ay=ay/n;h.az=az/n
+  h.mode=mode;h.filter=filter;h.hold=hold
+  h.reach=reach;h.force=force;h.strength=strength
+  return true
+}
+function prepareHands():void {
+  for(let i=0;i<count;i++){
+    const p=bodies[i]
+    if(!p.hands) continue
+    if(p.down>0.){clearHands(i);continue}
+    for(let s=0;s<2;s++){
+      const h=wrists[i*2+s]
+      if(!h.attached) continue
+      if(h.body>=0) bodies[h.body].holders++
+      if(h.mode==SWING) p.swinging=true
+    }
+  }
+}
+function stepHands(project:bool):void {
+  for(let i=0;i<count;i++){
+    const p=bodies[i]
+    if(!p.hands) continue
+    for(let s=0;s<2;s++){
+      const h=wrists[i*2+s]
+      if(!h.active) continue
+      if(project) h.solve(p)
+      else h.drive(p)
+    }
+  }
+}
+
+export function snapshotHands():usize {
+  for(let i=0;i<count*2;i++){
+    const h=wrists[i],k=i*HAND_STRIDE
+    if(!h.active){
+      for(let j=0;j<HAND_STRIDE;j++) handData[k+j]=0.
+      handData[k+7]=handData[k+8]=-1.
+      continue
+    }
+    handData[k]=1.;handData[k+1]=h.x;handData[k+2]=h.y;handData[k+3]=h.z
+    handData[k+4]=h.vx;handData[k+5]=h.vy;handData[k+6]=h.vz
+    handData[k+7]=h.body;handData[k+8]=h.terrain;handData[k+9]=h.load
+    handData[k+10]=h.hit;handData[k+11]=h.broken?1.:0.
+    handData[k+12]=h.hold?1.:0.;handData[k+13]=h.mode
+  }
+  return changetype<usize>(handData)
+}
+
 export function tick(): void {
+  if(activeHands) for(let i=0;i<2*count;i++) wrists[i].hit=wrists[i].load=0.
   for (let i=0;i<count;i++) { bodies[i].hit = 0.; bodies[i].land = 0. }
   // Resolve contested releases together. Two simultaneous releases drop the
   // ball, while a single release leaves the holder in control.
@@ -826,7 +1112,8 @@ export function tick(): void {
   }
   for (let step=0;step<3;step++) {
     for(let i=0;i<terrainCount;i++) terrains[i].advance(i)
-    for (let i=0;i<count;i++) bodies[i].holders=0
+    for (let i=0;i<count;i++) {bodies[i].holders=0;bodies[i].swinging=false}
+    if(activeHands) prepareHands()
     for (let i=0;i<count;i++) {
       const target=bodies[i].grip
       if(target>=0) bodies[target].holders++
@@ -838,6 +1125,7 @@ export function tick(): void {
       if(b.inv>0. && r.mode==0) b.drive()
     }
     for (let i=0;i<count;i++) if (bodies[i].kind==PERSON) bodies[i].reach()
+    if(activeHands) stepHands(false)
     for (let i=0;i<count;i++) {
       const b = bodies[i]
       if (!b.inv) continue
@@ -855,10 +1143,13 @@ export function tick(): void {
     }
     for (let pass=0;pass<3;pass++) {
       for(let j=0;j<linkCount;j++) links[j].solve()
+      if(activeHands) stepHands(true)
       for (let i=0;i<count;i++) for (let j=i+1;j<count;j++) contact(bodies[i],bodies[j],i,j)
       for (let i=0;i<count;i++) if (bodies[i].inv>0.) { if(rigs[i].mode==0) terrainCollide(bodies[i]); bodies[i].walls() }
     }
+    if(activeHands) for(let i=0;i<count;i++) if(bodies[i].down>0.) clearHands(i)
   }
+  if(activeHands) for(let i=0;i<2*count;i++) if(wrists[i].active) wrists[i].follow()
 }
 
 // Fixed readback layout shared with the host. No object pointers are exposed.
@@ -905,4 +1196,103 @@ export function snapshotScene():usize {
     sceneData[k+3]=b.carryX;sceneData[k+4]=b.carryZ
   }
   return changetype<usize>(sceneData)
+}
+
+// ---- Host-facing helpers for rules layers: teleport a body, and save/restore the whole world ----
+// place() moves one body and clears its transient motion state (respawn, next leg, checkpoint return).
+export function place(id:i32,x:f64,y:f64,z:f64,vx:f64,vy:f64,vz:f64):bool {
+  if(id<0 || id>=count || !isFinite(x+y+z+vx+vy+vz) || y<0.) return false
+  const b=bodies[id]
+  if(!b.inv) return false
+  if(b.kind==PERSON) clearHands(id)
+  b.x=x;b.y=y;b.z=z;b.vx=vx;b.vy=vy;b.vz=vz
+  b.tx=b.tz=b.wx=b.wz=0.;b.stumble=0.;b.down=0.;b.hit=0.;b.land=0.;b.kick=0.;b.queued=0.
+  b.jump=b.hold=false;b.grip=-1;b.support=-1;b.wasOn=-1;b.carried=-1;b.oldY=y
+  b.carryX=b.carryZ=b.slopeX=b.slopeZ=0.;b.ix=b.iz=b.aimX=b.aimZ=0.;b.holders=0;b.swinging=false
+  if(b.kind==PERSON){const r=rigs[id];r.mode=0;r.mask=0;r.terrain=-1;b.climbIntent=false;b.climbLock=false}
+  return true
+}
+
+const STATE_VERSION:f64=1., BODY_STATE=24, HAND_STATE=16, TERRAIN_STATE=10
+const stateScratch=new StaticArray<f64>(640)
+// Scratch buffer for hosts that want to save or edit a state without their own memory block.
+export function scratch_ptr():usize { return changetype<usize>(stateScratch) }
+// Number of f64 values saveState() writes for the current bodies and terrains.
+export function stateFloats():i32 { return 3+BODY_STATE*count+HAND_STATE*2*count+TERRAIN_STATE*terrainCount }
+
+// Deterministic checkpoint of everything that changes during play. Static setup
+// (kinds, radii, materials, terrain surfaces and links) is rebuilt by the rules.
+export function saveState(dst:usize,cap:i32):i32 {
+  const n=stateFloats()
+  if(cap<n) return -1
+  let k=0
+  store<f64>(dst+k*8,STATE_VERSION);k++
+  store<f64>(dst+k*8,<f64>count);k++
+  store<f64>(dst+k*8,<f64>terrainCount);k++
+  for(let i=0;i<count;i++){
+    const b=bodies[i]
+    store<f64>(dst+k*8,b.x);store<f64>(dst+(k+1)*8,b.y);store<f64>(dst+(k+2)*8,b.z);k+=3
+    store<f64>(dst+k*8,b.vx);store<f64>(dst+(k+1)*8,b.vy);store<f64>(dst+(k+2)*8,b.vz);k+=3
+    store<f64>(dst+k*8,b.tx);store<f64>(dst+(k+1)*8,b.tz);store<f64>(dst+(k+2)*8,b.wx);store<f64>(dst+(k+3)*8,b.wz);k+=4
+    store<f64>(dst+k*8,b.fx);store<f64>(dst+(k+1)*8,b.fz);k+=2
+    store<f64>(dst+k*8,b.ix);store<f64>(dst+(k+1)*8,b.iz);store<f64>(dst+(k+2)*8,b.aimX);store<f64>(dst+(k+3)*8,b.aimZ);k+=4
+    store<f64>(dst+k*8,b.stumble);store<f64>(dst+(k+1)*8,b.down);store<f64>(dst+(k+2)*8,b.kick);k+=3
+    store<f64>(dst+k*8,<f64>b.grip);store<f64>(dst+(k+1)*8,b.queued);store<f64>(dst+(k+2)*8,b.hold?1.:0.);k+=3
+    store<f64>(dst+k*8,b.jump?1.:0.);store<f64>(dst+(k+1)*8,<f64>b.support);k+=2
+  }
+  for(let i=0;i<count*2;i++){
+    const h=wrists[i],p=bodies[i>>1]
+    store<f64>(dst+k*8,h.active?1.:0.);store<f64>(dst+(k+1)*8,h.hold?1.:0.);store<f64>(dst+(k+2)*8,h.broken?1.:0.)
+    store<f64>(dst+(k+3)*8,<f64>h.mode);store<f64>(dst+(k+4)*8,<f64>h.filter);store<f64>(dst+(k+5)*8,<f64>h.body)
+    store<f64>(dst+(k+6)*8,<f64>h.terrain);k+=7
+    store<f64>(dst+k*8,h.x);store<f64>(dst+(k+1)*8,h.y);store<f64>(dst+(k+2)*8,h.z);k+=3
+    store<f64>(dst+k*8,h.vx);store<f64>(dst+(k+1)*8,h.vy);store<f64>(dst+(k+2)*8,h.vz);k+=3
+    store<f64>(dst+k*8,h.ox);store<f64>(dst+(k+1)*8,h.oy);store<f64>(dst+(k+2)*8,h.oz);k+=3
+  }
+  for(let i=0;i<terrainCount;i++){
+    const t=terrains[i]
+    store<f64>(dst+k*8,t.x);store<f64>(dst+(k+1)*8,t.top);store<f64>(dst+(k+2)*8,t.z);k+=3
+    store<f64>(dst+k*8,t.vx);store<f64>(dst+(k+1)*8,t.vy);store<f64>(dst+(k+2)*8,t.vz);k+=3
+    store<f64>(dst+k*8,t.sx);store<f64>(dst+(k+1)*8,<f64>t.tiltRate);store<f64>(dst+(k+2)*8,t.angle);store<f64>(dst+(k+3)*8,t.phase);k+=4
+  }
+  return k
+}
+
+export function loadState(src:usize,n:i32):bool {
+  if(n!=stateFloats()) return false
+  let k=0
+  if(load<f64>(src+k*8)!=STATE_VERSION) return false;k++
+  if(<i32>load<f64>(src+k*8)!=count || <i32>load<f64>(src+(k+1)*8)!=terrainCount) return false
+  k+=2
+  for(let i=0;i<count;i++){
+    const b=bodies[i]
+    b.x=load<f64>(src+k*8);b.y=load<f64>(src+(k+1)*8);b.z=load<f64>(src+(k+2)*8);k+=3
+    b.vx=load<f64>(src+k*8);b.vy=load<f64>(src+(k+1)*8);b.vz=load<f64>(src+(k+2)*8);k+=3
+    b.tx=load<f64>(src+k*8);b.tz=load<f64>(src+(k+1)*8);b.wx=load<f64>(src+(k+2)*8);b.wz=load<f64>(src+(k+3)*8);k+=4
+    b.fx=load<f64>(src+k*8);b.fz=load<f64>(src+(k+1)*8);k+=2
+    b.ix=load<f64>(src+k*8);b.iz=load<f64>(src+(k+1)*8);b.aimX=load<f64>(src+(k+2)*8);b.aimZ=load<f64>(src+(k+3)*8);k+=4
+    b.stumble=load<f64>(src+k*8);b.down=load<f64>(src+(k+1)*8);b.kick=load<f64>(src+(k+2)*8);k+=3
+    b.grip=<i32>load<f64>(src+k*8);b.queued=load<f64>(src+(k+1)*8);b.hold=load<f64>(src+(k+2)*8)>0.5;k+=3
+    b.jump=load<f64>(src+k*8)>0.5;b.support=<i32>load<f64>(src+(k+1)*8);k+=2
+    b.hands=0;b.swinging=false;b.holders=0
+  }
+  activeHands=0
+  for(let i=0;i<count*2;i++){
+    const h=wrists[i],p=bodies[i>>1],s=i&1
+    h.active=load<f64>(src+k*8)>0.5;h.hold=load<f64>(src+(k+1)*8)>0.5;h.broken=load<f64>(src+(k+2)*8)>0.5
+    h.mode=<i32>load<f64>(src+(k+3)*8);h.filter=<i32>load<f64>(src+(k+4)*8);h.body=<i32>load<f64>(src+(k+5)*8)
+    h.terrain=<i32>load<f64>(src+(k+6)*8);k+=7
+    h.x=load<f64>(src+k*8);h.y=load<f64>(src+(k+1)*8);h.z=load<f64>(src+(k+2)*8);k+=3
+    h.vx=load<f64>(src+k*8);h.vy=load<f64>(src+(k+1)*8);h.vz=load<f64>(src+(k+2)*8);k+=3
+    h.ox=load<f64>(src+k*8);h.oy=load<f64>(src+(k+1)*8);h.oz=load<f64>(src+(k+2)*8);k+=3
+    h.side=s==0?-.24:.24;h.load=0.;h.hit=0.
+    if(h.active){p.hands|=1<<s;activeHands++}
+  }
+  for(let i=0;i<terrainCount;i++){
+    const t=terrains[i]
+    t.x=load<f64>(src+k*8);t.top=load<f64>(src+(k+1)*8);t.z=load<f64>(src+(k+2)*8);k+=3
+    t.vx=load<f64>(src+k*8);t.vy=load<f64>(src+(k+1)*8);t.vz=load<f64>(src+(k+2)*8);k+=3
+    t.sx=load<f64>(src+k*8);t.tiltRate=load<f64>(src+(k+1)*8);t.angle=load<f64>(src+(k+2)*8);t.phase=load<f64>(src+(k+3)*8);k+=4
+  }
+  return true
 }

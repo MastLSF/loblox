@@ -214,6 +214,28 @@ function fixtures(scene,sim){
     })
     const plate=mesh(slab,new T.PlaneGeometry(w,d),new T.MeshBasicMaterial({map:ink,transparent:true,depthWrite:false}),0,.006)
     plate.castShadow=false;plate.rotation.x=-PI/2
+    if(sim.arms==='wall'){
+      const grid=texture(768,768,(c,w,h)=>{
+        c.fillStyle='#1751a2';c.fillRect(0,0,w,h)
+        c.textAlign='center';c.font='bold 23px Arial'
+        for(let i=1;i<=10;i++){
+          const y=h-i*h/10.4
+          c.fillStyle=i%2?'#ffffff30':'#ffffff65';c.fillRect(0,y-1,w,2)
+          for(let x=45;x<w;x+=75) c.fillRect(x-9,y-4,18,8)
+          if(!(i%2)){
+            c.fillStyle='#1751a2';c.fillRect(w/2-36,y-14,72,28)
+            c.fillStyle='#b8f5ff';c.fillText(i/2+' m',w/2,y+8)
+          }
+        }
+      })
+      mesh(slab,new T.PlaneGeometry(w,h),paint(0xffffff,grid),0,-h/2,d/2+.002)
+    }else if(sim.arms==='swing'){
+      mesh(slab,new T.CylinderGeometry(.47,.47,.19,32),paint(0xffbb27),0,-h+.09)
+      mesh(slab,new T.CylinderGeometry(.48,.48,.05,32),paint(0x163467),0,-h+.2)
+      mesh(slab,new T.CylinderGeometry(.052,.052,6,12),paint(0x193452),0,3)
+      const ring=mesh(root,new T.RingGeometry(.65,.71,64),paint(0xfff2c6),t.x,.013,t.z)
+      ring.rotation.x=-PI/2
+    }
     if(t.pivot) mesh(root,new T.CylinderGeometry(.19,.62,t.top,20),paint(0xffbd30),t.x,t.top/2,t.z)
     slab.matrixAutoUpdate=false
     return ()=>{
@@ -228,6 +250,23 @@ function fixtures(scene,sim){
     return bodies=>{const p=bodies[b.id];box.position.set(p.x,p.y+p.r,p.z)}
   })
   const cables=sim.links.map(l=>{
+    if(sim.arms==='hammer'){
+      const handle=new T.Group()
+      root.add(handle)
+      mesh(handle,new T.CylinderGeometry(.057,.071,l.length,16),paint(0x264164),0,l.length*.5)
+      mesh(handle,new T.CylinderGeometry(.093,.093,.37,16),paint(0xffad27),0,.05)
+      for(const y of [-.14,.24,.52]) mesh(handle,new T.CylinderGeometry(.109,.109,.046,16),paint(0x21314e),0,y)
+      mesh(handle,new RoundedBoxGeometry(.45,.41,.58,3,.073),paint(0xff6929),0,l.length)
+      for(const side of [-1,1]){
+        mesh(handle,new RoundedBoxGeometry(.43,.39,.09,2,.038),paint(0x273b58),0,l.length,side*.305)
+        mesh(handle,new T.BoxGeometry(.46,.42,.032),paint(0xffe083),0,l.length,side*.192)
+      }
+      return bodies=>{
+        const a=bodies[l.a],b=bodies[l.b]
+        handle.position.set(a.x,a.y+a.r,a.z)
+        handle.quaternion.setFromUnitVectors(V(0,1,0),V(b.x,b.y+b.r,b.z).sub(handle.position).normalize())
+      }
+    }
     const cable=mesh(root,new T.CylinderGeometry(.032,.032,1,10),paint(0x263855))
     const anchor=V(l.x,l.y,l.z)
     mesh(root,new T.SphereGeometry(.12,12,10),paint(0xffc333),l.x,l.y,l.z)
@@ -238,11 +277,22 @@ function fixtures(scene,sim){
       cable.quaternion.setFromUnitVectors(V(0,1,0),end.sub(anchor).normalize())
     }
   })
+  const grips=sim.arms?sim.bodies.filter(b=>b.kind==='person').flatMap(b=>[0,1].map(side=>{
+    const glow=mesh(root,new T.SphereGeometry(.14,16,12),new T.MeshBasicMaterial({color:side?0x36ffce:0xffc936,transparent:true,opacity:.66}))
+    glow.castShadow=false
+    return bodies=>{
+      const h=bodies[b.id].hands?.[side]
+      glow.visible=!!(h?.active&&(h.body>=0||h.terrain>=0))
+      if(glow.visible) glow.position.set(h.x,h.y,h.z)
+    }
+  })):[]
   return {
+    arms:sim.arms,
     active:!!(surfaces.length||boxes.length||cables.length),
     draw(bodies){for(const update of surfaces) update()
       for(const update of boxes) update(bodies)
       for(const update of cables) update(bodies)
+      for(const update of grips) update(bodies)
     },
     clear(){
       scene.remove(root)
@@ -319,10 +369,15 @@ export function stage(canvas,makeSkin){
     const deltaZ=pair?Math.abs(a.z-b.z):0
     let span=chase?Math.max(5.1,3.2/ratio):overview?Math.max(21/ratio,14.4):Math.max(6.25,4.93/ratio,(separation+2.42+deltaZ*.29)/ratio,deltaZ*1.1+4.5)
     if(field.active && !overview && !chase) span=Math.max(span,8.35,6.6/ratio)
+    if(field.arms && !overview && !chase) span=Math.max(5.6,4.7/ratio,(separation+2.7)/ratio,deltaZ+4.3,pair?Math.abs(a.y-b.y)*1.48+4.35:0)
     const tilt=chase?.48:overview?.75:.393+Math.min(.31,deltaZ*.044)
     target.set(overview?0:pair?(a.x+b.x)*.5:a.x,overview?.1:.64,overview?0:pair?(a.z+b.z)*.5:a.z)
     if(chase) target.y=1.09+a.y*.32
     if(field.active && !overview) target.y+=pair?(a.y+b.y)*.5+.55:a.y*.65
+    if(field.arms && !overview){
+      target.y=1.12+(pair?(a.y+b.y)*.5:a.y)
+      if(!chase && innerHeight>515 && innerWidth<=820 && ratio>1) target.y+=.56
+    }
     const speed=fresh?1:1-Math.exp(-dt*(chase?15:8.5))
     distance+=(span/(2*Math.tan(camera.fov*PI/360))-distance)*speed
     focus.lerp(target,speed)
@@ -335,7 +390,7 @@ export function stage(canvas,makeSkin){
     for(const [i,item] of items.entries()){
       const {group,model,marker,prop,contact,fade}=item
       const body=bodies[i]
-      group.visible=!!body && body.kind!=="box"
+      group.visible=!!body && body.kind!=="box" && !(field.arms==='hammer' && i>=2)
       if(!group.visible) {if(tags[i]) tags[i].hidden=true;continue}
       const {x,y,z}=body
       if(model) {
@@ -344,7 +399,7 @@ export function stage(canvas,makeSkin){
         marker.quaternion.setFromUnitVectors(V(0,0,1),V(-body.slopeX,1,-body.slopeZ).normalize())
         projected.set(x,y+body.height+.21,z).project(camera)
         const tag=tags[i]
-        const label=(i+1)+'P'+(body.down>0?' 倒地':body.stumble>.12?' 踉跄':bodies.some(p=>p.grip===i)?' 被抓':'')
+        const label=(i+1)+'P'+(body.down>0?' 倒地':body.stumble>.12?' 踉跄':bodies.some(p=>p.grip===i||p.hands?.some(h=>h.body===i))?' 被抓':'')
         if(tag.textContent!==label) tag.textContent=label
         tag.hidden=Math.abs(projected.x)>.94||Math.abs(projected.y)>.94||Math.abs(projected.z)>1
         tag.style.left=((1+projected.x)*50)+'%'

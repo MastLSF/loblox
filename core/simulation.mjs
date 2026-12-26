@@ -1,6 +1,8 @@
 const keys = 'x y z vx vy vz fx fz tx tz stumble down grip hold hit land kick height wx wz ix iz queued jump'.split(' ')
 const climbKeys = 'climbMode climbTerrain climbSide climbMask leftHandX leftHandY leftHandZ rightHandX rightHandY rightHandZ leftFootX leftFootY leftFootZ rightFootX rightFootY rightFootZ'.split(' ')
 const types = ['person','ball','pad','box']
+const handKeys='active x y z vx vy vz body terrain load hit broken hold mode'.split(' ')
+const handModes=['pull','swing','elastic']
 export const hz = 30
 export class Simulation {
   constructor(module) {
@@ -9,6 +11,7 @@ export class Simulation {
   setup({halfX,halfZ,bodies,terrain=[],links=[]}) {
     if (![halfX,halfZ].every(n=>Number.isFinite(n)&&n>=1.5)) throw Error('Invalid arena')
     this.core.reset(halfX,halfZ)
+    this.handView=null
     this.terrain = terrain.map(t=>({...t}))
     for(const t of this.terrain){
       const id=this.core.addTerrain(t.x,t.z,t.halfX??t.hx,t.halfZ??t.hz,t.top,!!t.climbable)
@@ -66,6 +69,13 @@ export class Simulation {
     this.core.snapshotClimb()
     k=0
     for (const body of this.bodies) for (const key of climbKeys) body[key]=this.climbView[k++]
+    if(this.handView){
+      this.core.snapshotHands()
+      for(const b of this.bodies) if(b.hands){
+        let index=b.id*2*handKeys.length
+        for(const h of b.hands) for(const key of handKeys) h[key]=this.handView[index++]
+      }
+    }
   }
   tune({inertia,instability}) { this.core.tune(inertia,instability) }
   input(id,{x=0,z=0,jump=false,hold=false,climb=false,climbMode=0,faceX=0,faceZ=0}={}) {
@@ -73,6 +83,23 @@ export class Simulation {
     if(faceX || faceZ) this.core.face(id,faceX,faceZ)
   }
   cancel(id) { this.core.cancel(id) }
+  // Shoulder-relative metres along world axes. Omit the offset to reach forward.
+  hand(id,side,{x,y,z,hold=false,mode='pull',body,terrain,reach=.74,force=105,strength=0,axis}={}) {
+    const b=this.bodies[id]
+    if(!Number.isInteger(id)||b?.kind!=='person'||(side!==0&&side!==1)) return false
+    if(body!==undefined&&(!Number.isInteger(body)||!this.bodies[body]||terrain!==undefined)) return false
+    if(terrain!==undefined&&(!Number.isInteger(terrain)||!this.terrain[terrain])) return false
+    const target=terrain!==undefined?16+terrain:body??-1
+    if(x===undefined&&y===undefined&&z===undefined){x=b.fx*reach;z=b.fz*reach}
+    if(!this.core.hand(id,side,x??0,y??0,z??0,+hold,handModes.indexOf(mode),target,
+      reach,force,strength,axis?.x??0,axis?.y??0,axis?.z??0)) return false
+    if(!this.handView) this.handView=new Float64Array(this.core.memory.buffer,this.core.snapshotHands(),2*handKeys.length*this.bodies.length)
+    b.hands??=[{},{}]
+    return true
+  }
+  releaseHand(id,side) {
+    if(Number.isInteger(id) && this.bodies[id] && (side===0||side===1)) this.core.releaseHand(id,side)
+  }
   beginClimb(id,mode=1) { const ok=!!this.core.beginClimb(id,mode); this.read(); return ok }
   endClimb(id) { this.core.endClimb(id); this.read() }
   attachClimbLimb(id,{limb,terrain=0,side=0,u=0,height=1}={}) {

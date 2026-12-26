@@ -1,11 +1,59 @@
+import {armControls} from './arena.mjs'
+import {bindRelativeDrag} from '../input/relative.mjs'
+
+// A two-zone test surface. Routing, display and reset belong only to the lab.
+export function relativePad(){
+  const pad=document.querySelector('#pad'),area=document.querySelector('#padArea')
+  const points=[...area.children].map(section=>({
+    section,marker:section.querySelector('b'),finger:section.querySelector('i'),
+    readout:section.querySelector('output'),x:0,y:0
+  }))
+  function place(node,x,y){
+    node.style.left=x+'px'
+    node.style.top=y+'px'
+  }
+  function draw(p,phase,e){
+    const active=phase==='start'||phase==='move'
+    p.finger.hidden=!active
+    if(active){
+      const rect=p.section.getBoundingClientRect()
+      place(p.finger,e.clientX-rect.left,e.clientY-rect.top)
+    }
+    place(p.marker,p.x,p.y)
+    p.readout.textContent=p.marker.textContent+'  Δ '+Math.round(p.x-p.homeX)+', '+Math.round(p.y-p.homeY)+' px'
+  }
+  const drag=bindRelativeDrag(area,e=>{
+    const rect=area.getBoundingClientRect()
+    return points[+(e.clientX>=rect.left+rect.width/2)]
+  },draw)
+  function reset(){
+    drag.clear()
+    for(const p of points){
+      p.x=p.homeX=p.section.clientWidth/2
+      p.y=p.homeY=p.section.clientHeight/2
+      draw(p)
+    }
+  }
+  pad.addEventListener('close',drag.clear)
+  window.addEventListener('resize',()=>{if(pad.open) reset()})
+  document.querySelector('#padExit').onclick=()=>pad.close()
+  document.querySelector('#padReset').onclick=reset
+  return ()=>{
+    pad.showModal()
+    reset()
+  }
+}
+
 export function controls({canvas,reset,push,unfold,cancel}){
   const down=new Set(), held=new Map(), pressed=new Set()
   const stick=document.querySelector('#stick'),hint=document.querySelector('#hint')
   let pointer=null,x=0,z=0
+  const origin={},drag={}
   const allowed=['KeyW','KeyS','KeyA','KeyD','ArrowLeft','ArrowUp','ArrowDown','ArrowRight','KeyE','ShiftRight','ShiftLeft','Space','Enter','KeyF','KeyR']
   const keys=(...names)=>names.some(k=>down.has(k) || pressed.has(k))
+  allowed.push('KeyQ','Slash')
   window.addEventListener('keydown',e=>{
-    if(e.ctrlKey||e.altKey||e.metaKey||!allowed.includes(e.code)||document.querySelector('dialog').open) return
+    if(e.ctrlKey||e.altKey||e.metaKey||!allowed.includes(e.code)||document.querySelector('dialog[open]')) return
     if(e.target.type==='range' && e.code.startsWith('Arrow')) return
     e.preventDefault()
     if(e.repeat) return
@@ -42,33 +90,41 @@ export function controls({canvas,reset,push,unfold,cancel}){
     if(e.pointerId!==pointer?.id) return
     pointer=null;stick.hidden=true;x=z=0
   })
-  for(const name of ['jump','push','grab']){
+  for(const name of ['jump','push','grab','aux']){
     const el=document.querySelector('#'+name)
     capture(el,e=>{
       if(held.has(name)) return false
       held.set(name,e.pointerId)
+      if(name==='grab'||name==='aux') origin[name]={x:e.clientX,y:e.clientY}
       el.classList.add('active')
       if(name==='push') push()
       else pressed.add(name)
-    },null,e=>{
+    },e=>{
+      const aim=origin[name]
+      if(held.get(name)!==e.pointerId||!aim) return
+      const x=e.clientX-aim.x,y=e.clientY-aim.y,d=Math.hypot(x,y)
+      if(d>5 || drag[name]) drag[name]={x:x/Math.max(58,d),y:y/Math.max(58,d)}
+    },e=>{
       if(held.get(name)!==e.pointerId) return
+      origin[name]=drag[name]=null
       el.classList.remove('active')
       held.delete(name)
       if(e.type!=='pointerup') {
         pressed.delete(name)
-        if(name==='grab') cancel(0)
+        if(name==='grab'||name==='aux') cancel(0)
       }
     })
   }
   function clear(){
     cancel(0);cancel(1)
     down.clear();held.clear();pressed.clear()
+    origin.grab=origin.aux=drag.grab=drag.aux=null
     pointer=null;x=z=0;stick.hidden=true
     for(const el of document.querySelectorAll('#actions button')) el.classList.remove('active')
   }
   let heading=0
   function align(a){heading=Math.atan2(a.fx,a.fz)}
-  function apply(sim,chase){
+  function apply(sim,chase,arms){
     const a=sim.bodies[0]
     const p1={x:x+keys('KeyD')-keys('KeyA'),z:z+keys('KeyS')-keys('KeyW'),
       jump:held.has('jump')||keys('Space','jump'),hold:held.has('grab')||keys('KeyE','grab')}
@@ -87,6 +143,10 @@ export function controls({canvas,reset,push,unfold,cancel}){
       const right=p2.x
       p2.x=-p2.z*fx-right*fz
       p2.z=-p2.z*fz+right*fx
+    }
+    if(arms){
+      p2.left=keys('Slash')
+      armControls(sim,arms,p1,p2,held.has('aux')||keys('KeyQ','aux'),drag.grab,drag.aux)
     }
     sim.input(0,p1)
     sim.input(1,p2)

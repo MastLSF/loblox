@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import {chromium} from '../../games/rubber-ball-arena/node_modules/playwright/index.mjs'
+import {chromium} from 'playwright'
 const browser=await chromium.launch({channel:'msedge',headless:true,args:['--enable-unsafe-swiftshader']})
 try{
   const page=await browser.newPage({offline:true,viewport:{width:960,height:600},hasTouch:true})
@@ -93,6 +93,28 @@ try{
   assert.ok((await read(1))[1]<1)
   await key.press('v');await go(940)
   assert.ok((await read(2))[0]>1)
+  const hand=side=>page.evaluate(n=>Array.from(new Float64Array(core.memory.buffer,core.snapshotHands()+n*112,14)),side)
+  await key.press('v');await go(490)
+  assert.equal((await hand(0))[7],2)
+  await key.down('e');await go(460)
+  assert.ok((await read(1))[0]<-.87,'hammer sweep missed 2P')
+  await key.down('q');await go(80)
+  assert.equal((await hand(0))[0],0)
+  await key.up('q');await key.up('e')
+  await key.press('v');await key.down('e');await key.down('d');await go(1080)
+  assert.equal((await hand(1))[8],0)
+  assert.ok((await read())[1]>.45)
+  await key.up('e');await key.up('d');await go(80)
+  assert.equal((await hand(1))[0],0)
+  await key.press('v');await key.down('e');await go(450)
+  await key.down('q');await go(200);await key.up('e');await go(300)
+  assert.equal((await hand(0))[8],0)
+  assert.ok((await read())[1]>1)
+  await key.up('q')
+  await key.press('v');await key.down('e');await key.down('Shift');await go(340)
+  assert.equal((await hand(1))[7],1)
+  assert.equal((await hand(3))[7],0)
+  await key.up('Shift');await key.up('e')
   await key.press('v');await go(45)
   assert.equal((await read())[0],-1.38)
   const climbed=await page.evaluate(()=>{
@@ -259,6 +281,69 @@ try{
     return {x:b.x+b.width/2,y:b.y+b.height/2,id}
   }
   const menu=await button('#lab',1)
+  // Verify the rendered centres, including when fingers cross the midline.
+  await page.touchscreen.tap(menu.x,menu.y)
+  await click('#openPad')
+  const centres=()=>page.locator('#padArea b').evaluateAll(nodes=>nodes.flatMap(node=>{
+    const rect=node.getBoundingClientRect()
+    return [rect.left+rect.width/2,rect.top+rect.height/2]
+  }))
+  const home=await centres()
+  // The controlled animation clock does not flush Chromium's touch queue.
+  async function movePad(...points){
+    const last=points.at(-1)
+    await page.evaluate(({x,y})=>{
+      window.padMoved=false
+      document.querySelector('#padArea').addEventListener('pointermove',function moved(e){
+        if(Math.abs(e.clientX-x)>.05||Math.abs(e.clientY-y)>.05) return
+        window.padMoved=true
+        this.removeEventListener('pointermove',moved)
+      })
+    },last)
+    await touch('Move',...points)
+    await page.waitForFunction(()=>window.padMoved,undefined,{polling:10,timeout:2000})
+  }
+  async function expectOffset(...delta){
+    const result=await centres()
+    assert.ok(result.every((n,i)=>Math.abs(n-home[i]-delta[i])<.05),JSON.stringify({home,result,delta}))
+  }
+  const a1={id:1,x:148,y:240}, b1={id:2,x:245,y:540}
+  await touch('Start',a1,b1)
+  await expectOffset(0,0,0,0)
+  a1.x+=72;a1.y-=44;b1.x-=81;b1.y+=50
+  await movePad(a1,b1)
+  await go(100)
+  await expectOffset(72,-44,-81,50)
+  await touch('End',a1)
+  b1.y-=26
+  await movePad(b1)
+  await go(120)
+  await expectOffset(72,-44,-81,24)
+  await touch('Cancel')
+  await go(180)
+  await expectOffset(72,-44,-81,24)
+  await page.mouse.move(60,610)
+  await page.mouse.down()
+  await expectOffset(72,-44,-81,24)
+  await page.mouse.move(31,711)
+  await page.mouse.up()
+  await page.mouse.move(320,311)
+  await go(260)
+  await expectOffset(43,57,-81,24)
+  await click('#padReset')
+  await expectOffset(0,0,0,0)
+  await page.mouse.move(160,310)
+  await page.mouse.down()
+  await page.mouse.move(175,322)
+  await page.evaluate(()=>window.dispatchEvent(new Event('blur')))
+  await page.mouse.move(225,380)
+  await page.mouse.up()
+  await expectOffset(15,12,0,0)
+  await click('#padExit')
+  await key.press('t')
+  assert.ok(await page.locator('#pad').isVisible())
+  await key.press('Escape')
+  assert.ok(!await page.locator('#pad').isVisible())
   await page.touchscreen.tap(menu.x,menu.y)
   const ramp=await button('[data-lab="1"]',1)
   await page.touchscreen.tap(ramp.x,ramp.y)
@@ -266,6 +351,21 @@ try{
   assert.ok((await read())[0]>-1.1)
   await click('#lab');await click('[data-lab="0"]');await go(70)
   const grab=await button('#grab',2), jump=await button('#jump',3)
+  await click('#lab');await click('[data-lab="7"]')
+  const left=await button('#aux',4)
+  await touch('Start',grab);await go(450)
+  await touch('Start',grab,left);await go(210)
+  await touch('End',grab);await go(350)
+  assert.ok((await read())[1]>1 && (await hand(0))[8]===0)
+  await touch('End');await go(80)
+  await click('#lab');await click('[data-lab="8"]')
+  await touch('Start',left,grab)
+  await touch('Move',{...left,y:left.y-66},{...grab,y:grab.y+56})
+  await go(260)
+  assert.ok((await hand(0))[2]-(await hand(1))[2]>.9,'independent wrist drags')
+  await touch('Cancel');await go(100)
+  assert.equal((await hand(0))[0]+(await hand(1))[0],0)
+  await click('#lab');await click('[data-lab="0"]');await go(70)
   const axis={x:69,y:671,id:1}
   await touch('Start',axis);axis.x+=130
   await touch('Move',axis);await touch('Start',axis,grab)
@@ -304,6 +404,12 @@ try{
     await click('#lab')
     const bounds=await page.locator('#scenes').boundingBox()
     assert.ok(bounds.x>=0 && bounds.y+bounds.height<=height)
+    await click('#openPad')
+    const padBounds=await page.locator('#padArea').boundingBox()
+    assert.ok(padBounds.width===width && padBounds.height>height*.5)
+    assert.ok(await page.locator('#pad').evaluate(el=>el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight))
+    await click('#padExit')
+    await click('#lab')
     await click('[data-lab="0"]')
     await go(65);await shot('screen-'+width+'x'+height)
     await click('#fine')
